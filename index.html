@@ -109,7 +109,9 @@
   const $ = id => document.getElementById(id);
   const showMessage = (message, kind="") => { $("message").textContent = message; $("message").className = "status " + kind; };
   const safe = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-  let client, roomId=null, roomCode=null, role=null, seat=null, channel=null, stateChannel=null, currentUser=null, reconnecting=false;
+  let client, roomId=null, roomCode=null, role=null, seat=null, channel=null, currentUser=null;
+  let lastStateUpdatedAt="", reconnecting=false, restorePending=false;
+  const ROOM_CONTEXT_KEY="houseOfGames.roomContext.v1";
 
   function configured() {
     return SUPABASE_URL.startsWith("https://") && SUPABASE_URL.endsWith(".supabase.co") &&
@@ -132,6 +134,10 @@
   function setConnected(label, ok=true){$("connectionLabel").textContent=label;$("connectionLabel").className=ok?"success small":"error small";}
   function render(state) {
     if(!state) return;
+    const updatedAt=state.updated_at || "";
+    // ISO timestamps retain sub-millisecond precision when compared as strings.
+    if(updatedAt && lastStateUpdatedAt && updatedAt < lastStateUpdatedAt) return;
+    if(updatedAt) lastStateUpdatedAt=updatedAt;
     const s=state.public_state || state;
     $("gameStatus").textContent=(s.status||"lobby").toUpperCase();
     $("roundLabel").textContent=s.current_round || "Waiting for the host to select a round";
@@ -147,27 +153,73 @@
     if(role!=="host") return;
     try {
       const members=await rpc("host_list_members",{p_room_id:roomId});
-      $("membersList").innerHTML=members.map(m=>`<div>${safe(m.display_name)} — ${safe(m.role)}${m.seat_number?` (seat ${m.seat_number})`:""}</div>`).join("") || "No contestants have joined yet.";
+      $("membersList").innerHTML=members.map(m=>{
+        const seatText=m.seat_number?` (seat ${m.seat_number})`:"";
+        const release=m.role==="contestant"?` <button class="danger small release-seat" data-seat="${Number(m.seat_number)}" type="button">Release seat</button>`:"";
+        return `<div class="row" style="justify-content:space-between;margin:8px 0"><span>${safe(m.display_name)} — ${safe(m.role)}${seatText}</span>${release}</div>`;
+      }).join("") || "No contestants have joined yet.";
     } catch(e){$("membersList").textContent=e.message;}
   }
-  async function subscribe() {
-    if(channel) await client.removeChannel(channel);
-    channel=client.channel("game-"+roomId)
-      .on("postgres_changes",{event:"UPDATE",schema:"public",table:"game_state",filter:"room_id=eq."+roomId},payload=>{
-        render(payload.new);
-      }).subscribe(status=>{
-        if(status==="SUBSCRIBED") setConnected("Live updates connected");
-        else if(status==="CHANNEL_ERROR"||status==="TIMED_OUT") setConnected("Live connection interrupted — retrying",false);
-      });
-    const initial=await rpc("get_game_state",{p_room_id:roomId});
-    render(initial);
+  async function fetchLatestState() {
+    if(!roomId || !client) return;
+    const requestedRoomId=roomId;
+    const latest=await rpc("get_game_state",{p_room_id:requestedRoomId});
+    if(roomId!==requestedRoomId) return;
+    render(latest);
     if(role==="host") await refreshMembers();
   }
+  async function subscribe() {
+    if(!roomId || reconnecting) return;
+    reconnecting=true;
+    try {
+      if(channel) { const old=channel; channel=null; await client.removeChannel(old); }
+      channel=client.channel("game-"+roomId)
+        .on("postgres_changes",{event:"UPDATE",schema:"public",table:"game_state",filter:"room_id=eq."+roomId},payload=>render(payload.new))
+        .subscribe(status=>{
+          if(status==="SUBSCRIBED") {
+            setConnected("Live updates connected");
+            // Re-fetch after every successful subscription: Realtime events may have been missed.
+            fetchLatestState().catch(e=>setConnected("Connected, but state refresh failed: "+e.message,false));
+          } else if(status==="CHANNEL_ERROR"||status==="TIMED_OUT"||status==="CLOSED") {
+            setConnected("Live connection interrupted — waiting to reconnect",false);
+          }
+        });
+      // Load state even if the channel is still negotiating or ultimately fails.
+      fetchLatestState().catch(e=>setConnected("Could not load latest state: "+e.message,false));
+    } finally { reconnecting=false; }
+  }
+  function saveRoomContext(result, selectedRole) {
+    const context={roomCode:result.room_code || roomCode || null,role:selectedRole,
+      displayName:result.display_name || (selectedRole==="host"?$("hostName").value.trim():$("displayName").value.trim()),savedAt:Date.now()};
+    try { localStorage.setItem(ROOM_CONTEXT_KEY,JSON.stringify(context)); } catch(e) { /* Storage may be disabled; manual rejoin remains available. */ }
+  }
+  async function restoreRoom() {
+    let saved=null;
+    try { saved=JSON.parse(localStorage.getItem(ROOM_CONTEXT_KEY)||"null"); } catch(e) { saved=null; }
+    await ensureSession();
+    if(saved && saved.roomCode && ["host","contestant","tv"].includes(saved.role)) {
+      const result=saved.role==="host"
+        ? await rpc("host_rejoin_room",{p_room_code:saved.roomCode})
+        : await rpc("join_game_room",{p_room_code:saved.roomCode,p_display_name:saved.displayName||"Player",p_requested_role:saved.role});
+      enterGame(result,saved.role);
+      showMessage("Your previous room and seat have been restored.","success");
+      return true;
+    }
+    // Host fallback prevents accidental room creation if local storage was cleared.
+    const hostRoom=await rpc("host_restore_active_room",{});
+    if(hostRoom) {
+      enterGame(hostRoom,"host");
+      showMessage("Your existing host room has been restored. Its code is not recoverable from the database; use the code you previously shared.","success");
+      return true;
+    }
+    return false;
+  }
   function enterGame(result, selectedRole) {
-    roomId=result.room_id; roomCode=result.room_code || $("roomCode").value.trim().toUpperCase();
-    role=selectedRole; seat=result.seat_number||null;
+    roomId=result.room_id; roomCode=result.room_code || roomCode || $("roomCode").value.trim().toUpperCase();
+    role=selectedRole; seat=result.seat_number||null; lastStateUpdatedAt=0;
+    saveRoomContext(result,selectedRole);
     $("connect").classList.add("hidden");$("game").classList.remove("hidden");
-    $("rolePill").textContent=role;$("roomCodeDisplay").textContent=roomCode||"TV DISPLAY";
+    $("rolePill").textContent=role;$("roomCodeDisplay").textContent=roomCode||(role==="host"?"CODE NOT RECOVERABLE":"TV DISPLAY");
     $("roleDetails").textContent=role==="host"?"You control the game. Keep this browser session private.":role==="tv"?"This screen is read-only and displays the shared game.":`You are ${result.display_name||"a contestant"} in seat ${seat}.`;
     $("hostControls").classList.toggle("hidden",role!=="host");
     $("contestantControls").classList.toggle("hidden",role!=="contestant");
@@ -176,10 +228,16 @@
   }
   async function createRoom() {
     try {
-      $("createBtn").disabled=true;showMessage("Creating your room…");
+      $("createBtn").disabled=true;showMessage("Checking for your existing room…");
       await ensureSession();
-      const result=await rpc("create_game_room",{p_host_name:$("hostName").value.trim()||"Host"});
-      enterGame(result,"host");showMessage("Room created. Share the six-character code with the other devices.","success");
+      let result=await rpc("host_restore_active_room",{});
+      if(result) {
+        enterGame(result,"host");
+        showMessage("Your existing host room was restored. No second room was created.","success");
+      } else {
+        result=await rpc("create_game_room_safe",{p_host_name:$("hostName").value.trim()||"Host"});
+        enterGame(result,"host");showMessage("Room created. Share the six-character code with the other devices.","success");
+      }
     } catch(e){showMessage("Could not create room: "+e.message,"error");}
     finally{$("createBtn").disabled=false;}
   }
@@ -196,6 +254,16 @@
       enterGame(result,selectedRole);showMessage("Joined successfully. This screen will update as the game changes.","success");
     } catch(e){showMessage("Could not join room: "+e.message,"error");}
     finally{$("joinBtn").disabled=false;}
+  }
+  async function releaseSeat(seatNumber) {
+    const n=Number(seatNumber);
+    if(!Number.isInteger(n) || n<1 || n>4) return;
+    if(!confirm(`Release contestant seat ${n}? Only do this if you are sure the contestant has abandoned the game. Their membership and private submissions for this room will be removed, and the seat score reset.`)) return;
+    try {
+      const result=await rpc("host_release_contestant_seat",{p_room_id:roomId,p_seat_number:n});
+      $("hostNotice").textContent=`Seat ${n} released${result.released_name?` from ${result.released_name}`:""}.`;
+      await fetchLatestState();
+    } catch(e) { $("hostNotice").textContent=e.message; }
   }
   async function hostPublish() {
     try {
@@ -228,7 +296,8 @@
   }
   async function leave() {
     if(channel){await client.removeChannel(channel);channel=null;}
-    roomId=null;roomCode=null;role=null;seat=null;
+    try { localStorage.removeItem(ROOM_CONTEXT_KEY); } catch(e) {}
+    roomId=null;roomCode=null;role=null;seat=null;lastStateUpdatedAt=0;
     $("game").classList.add("hidden");$("connect").classList.remove("hidden");
     showMessage("You have left this screen. Your authenticated session remains in this browser.");
   }
@@ -237,6 +306,23 @@
   $("buzzerBtn").addEventListener("click",()=>hostBuzzer(true));$("closeBuzzerBtn").addEventListener("click",()=>hostBuzzer(false));
   $("buzzBtn").addEventListener("click",contestantBuzz);$("answerBtn").addEventListener("click",contestantAnswer);
   $("leaveBtn").addEventListener("click",leave);
+  $("membersList").addEventListener("click",event=>{
+    const button=event.target.closest("button.release-seat");
+    if(button) releaseSeat(button.dataset.seat);
+  });
+  window.addEventListener("offline",()=>setConnected("Device is offline",false));
+  window.addEventListener("online",()=>{
+    if(roomId) {
+      setConnected("Internet restored — resynchronising",false);
+      subscribe().catch(e=>setConnected("Reconnection failed: "+e.message,false));
+    } else if(restorePending) {
+      restoreRoom().then(()=>{restorePending=false;}).catch(e=>{
+        restorePending=true;
+        showMessage("Still unable to restore your previous room: "+e.message+" You can retry by refreshing or enter the room code manually.","error");
+      });
+    }
+  });
+  document.addEventListener("visibilitychange",()=>{ if(!document.hidden && roomId) fetchLatestState().catch(e=>setConnected("State refresh failed: "+e.message,false)); });
   if(!configured()){
     showMessage("Setup required: open index.html and replace SUPABASE_URL and SUPABASE_ANON_KEY with your Supabase project URL and publishable key.");
   } else {
@@ -244,6 +330,12 @@
     showMessage("Supabase settings detected. Sign in anonymously when you create or join a room.");
     client.auth.onAuthStateChange((event,session)=>{
       if(event==="SIGNED_OUT") setConnected("Signed out",false);
+    });
+    // Restore after Supabase has loaded its persisted anonymous-auth session.
+    restorePending=true;
+    restoreRoom().then(()=>{restorePending=false;}).catch(e=>{
+      restorePending=true;
+      showMessage("Could not restore your previous room: "+e.message+" You can re-enter its room code below. The saved details have been kept.","error");
     });
   }
 })();
